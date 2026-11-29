@@ -16,9 +16,16 @@ if(CFG.DARVIK_SUPABASE_URL && CFG.DARVIK_SUPABASE_ANON_KEY){
   sbDarvik = window.supabase.createClient(CFG.DARVIK_SUPABASE_URL, CFG.DARVIK_SUPABASE_ANON_KEY, {
     auth: { storageKey: 'darvik-auth-coletor' }
   });
+  // Registrado já aqui (não dentro de renderApp()) para não perder o evento:
+  // o Supabase processa o link de "Esqueceu a senha?" assim que a página
+  // carrega, antes de qualquer outro código deste arquivo rodar.
+  sbDarvik.auth.onAuthStateChange(function(event){
+    if(event === 'PASSWORD_RECOVERY'){ RECOVERY_MODE = true; renderSetNewPasswordByEmail(); }
+  });
 }
 
 /* ============ SESSÃO ============ */
+var RECOVERY_MODE = false; // true enquanto a pessoa está no link de "Esqueceu a senha?" (e-mail)
 var SESSION = null;
 try{ var s = localStorage.getItem('coletor_session'); if(s) SESSION = JSON.parse(s); }catch(e){}
 function setSession(u){ SESSION = u; try{ localStorage.setItem('coletor_session', JSON.stringify(u)); }catch(e){} }
@@ -239,6 +246,7 @@ function auditCtx(){ return { user_id: SESSION?SESSION.id:null, user_name: SESSI
 /* ============ ROTEAMENTO SIMPLES ============ */
 var app = document.getElementById('app');
 function renderApp(){
+  if(RECOVERY_MODE){ return; } // tela de "nova senha" (link de e-mail) cuida da própria renderização
   app.innerHTML = '';
   if(!sb || !sbDarvik){ renderConfigMissing(); return; }
   if(!SESSION){ renderLogin(); return; }
@@ -326,7 +334,8 @@ function renderLogin(){
 var IC_LOCK_S = '<svg class="i-left" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>';
 var IC_USER_S = '<svg class="i-left" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="3.4"/><path d="M4.5 20c0-3.9 3.4-7 7.5-7s7.5 3.1 7.5 7"/></svg>';
 function pwField(id, label, ph, icon, type){
-  return '<div class="cl-field"><label for="'+id+'">'+label+'</label><div class="cl-input">'+icon+'<input type="'+(type||'password')+'" id="'+id+'" placeholder="'+ph+'" autocomplete="'+(type==='text'?'username':'new-password')+'" autocapitalize="off" autocorrect="off"></div></div>';
+  var ac = type==='text' ? 'username' : (type==='email' ? 'email' : 'new-password');
+  return '<div class="cl-field"><label for="'+id+'">'+label+'</label><div class="cl-input">'+icon+'<input type="'+(type||'password')+'" id="'+id+'" placeholder="'+ph+'" autocomplete="'+ac+'" autocapitalize="off" autocorrect="off"></div></div>';
 }
 function authShell(title, lead, body, btnId, btnLabel, linkId, linkLabel){
   app.innerHTML =
@@ -349,21 +358,50 @@ function authShell(title, lead, body, btnId, btnLabel, linkId, linkLabel){
   };
 }
 function renderForgot(prefill){
-  var ui = authShell('Esqueci minha senha', 'Informe seu usuário. O administrador receberá o pedido e vai gerar uma senha temporária para você.',
-    pwField('f-fuser','Usuário','Digite seu usuário de acesso', IC_USER_S, 'text'), 'btn-send-reset','Enviar pedido','btn-back-login','Voltar ao login');
-  var inp = document.getElementById('f-fuser'); inp.value = prefill || '';
+  var ic_email = '<svg class="i-left" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M4 6.5l8 6 8-6"/></svg>';
+  var ui = authShell('Esqueci minha senha', 'Digite o e-mail cadastrado. Vamos enviar um link para você definir uma senha nova.',
+    pwField('f-femail','E-mail','seu@email.com', ic_email, 'email'), 'btn-send-reset','Enviar link por e-mail','btn-back-login','Voltar ao login');
+  var inp = document.getElementById('f-femail');
+  if(prefill && prefill.indexOf('@') > 0) inp.value = prefill;
   var btn = document.getElementById('btn-send-reset');
   document.getElementById('btn-back-login').addEventListener('click', renderLogin);
-  btn.addEventListener('click', function(){
+  function send(){
     ui.clear();
-    var u = inp.value.trim();
-    if(!u){ ui.err('Informe seu usuário.'); return; }
+    var email = inp.value.trim();
+    if(!email || email.indexOf('@') < 0){ ui.err('Digite um e-mail válido.'); return; }
     btn.disabled = true;
-    DB.requestReset(u).then(function(){
-      ui.ok('Pedido enviado. Fale com o administrador para receber sua senha temporária.');
-    }).catch(function(err){
-      ui.err('Não foi possível enviar o pedido agora. Fale diretamente com o administrador.'+errDetail(err)); btn.disabled = false;
-    });
+    sbDarvik.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin + window.location.pathname })
+      .then(function(){
+        ui.ok('Se esse e-mail estiver cadastrado, enviamos um link para redefinir a senha. Confira também a caixa de spam.');
+      }).catch(function(){
+        ui.ok('Se esse e-mail estiver cadastrado, enviamos um link para redefinir a senha. Confira também a caixa de spam.');
+      }).then(function(){ btn.disabled = false; });
+  }
+  btn.addEventListener('click', send);
+  inp.addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); send(); } });
+}
+function renderSetNewPasswordByEmail(){
+  var ui = authShell('Nova senha', 'Defina a nova senha da sua conta.',
+    pwField('f-rnp1','Nova senha','Mínimo de 6 caracteres', IC_LOCK_S) + pwField('f-rnp2','Confirmar nova senha','Digite de novo', IC_LOCK_S),
+    'btn-rnp-save','Salvar nova senha', null, null);
+  var btn = document.getElementById('btn-rnp-save');
+  btn.addEventListener('click', async function(){
+    ui.clear();
+    var p1 = document.getElementById('f-rnp1').value, p2 = document.getElementById('f-rnp2').value;
+    var e = validNewPass(p1, p2); if(e){ ui.err(e); return; }
+    btn.disabled = true;
+    try{
+      var r = await sbDarvik.auth.updateUser({ password: p1 });
+      if(r.error) throw r.error;
+      RECOVERY_MODE = false;
+      try{ await sbDarvik.auth.signOut(); }catch(err){}
+      clearSession();
+      ui.ok('Senha redefinida! Redirecionando para o login…');
+      setTimeout(renderApp, 1200);
+    }catch(err){
+      ui.err('Não foi possível salvar a nova senha agora.'+errDetail(err));
+      btn.disabled = false;
+    }
   });
 }
 function validNewPass(p1, p2){
