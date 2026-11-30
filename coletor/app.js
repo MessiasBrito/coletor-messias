@@ -224,6 +224,14 @@ var DB = {
     var r = await q; if(r.error) throw r.error;
     return (r.data||[]).sort(function(a,b){ return b.quantity-a.quantity; });
   },
+  /* Tudo que está guardado numa localização, de QUALQUER produto — usado para
+     avisar o operador quando ele bipa um endereço que já tem um item
+     diferente guardado (evita misturar produtos na mesma caixinha/posição). */
+  async stockAtLocationRaw(locationId){
+    var r = await sb.from('estoque').select('*').eq('location_id', locationId).gt('quantity', 0);
+    if(r.error) throw r.error;
+    return r.data || [];
+  },
   async addMovement(m){ m.id = uid('mov'); m.timestamp = new Date().toISOString(); var r = await sb.from('movimentacoes_estoque').insert(m); if(r.error) throw r.error; },
   async addAudit(a){ a.id = uid('audit'); a.timestamp = new Date().toISOString(); var r = await sb.from('auditoria').insert(a); if(r.error) throw r.error; },
   /* Ocorrências (botão "Negar"): ficam no banco do painel (DarvikControl). */
@@ -692,6 +700,26 @@ function ensureJsQr(cb){
 /* ============ NEGAR (ocorrência) ============
    Folha de baixo para o operador negar a confirmação: Falta, Sobra ou Outros.
    Devolve (via Promise) { kind, actual_qty, justification } ou null se cancelar. */
+/* Sheet de confirmação genérica (sim/não), no mesmo estilo visual do
+   negarSheet — usada, por ex., para confirmar armazenagem num endereço que
+   já tem um produto diferente guardado. */
+function confirmSheet(o){
+  return new Promise(function(resolve){
+    var back = document.createElement('div'); back.className = 'sheet-back';
+    back.innerHTML =
+      '<div class="sheet" role="dialog" aria-label="'+esc(o.title||'Confirmar')+'">'+
+        '<h3>'+esc(o.title||'Confirmar')+'</h3>'+
+        '<p class="sheet-sub">'+esc(o.message||'')+'</p>'+
+        '<button class="btn btn-primary" id="cf-yes">'+esc(o.confirmLabel||'Sim, continuar')+'</button>'+
+        '<button class="btn" id="cf-no">'+esc(o.cancelLabel||'Cancelar')+'</button>'+
+      '</div>';
+    document.body.appendChild(back);
+    function close(v){ back.remove(); resolve(v); }
+    document.getElementById('cf-yes').addEventListener('click', function(){ close(true); });
+    document.getElementById('cf-no').addEventListener('click', function(){ close(false); });
+    back.addEventListener('click', function(e){ if(e.target===back) close(false); });
+  });
+}
 function negarSheet(o){
   return new Promise(function(resolve){
     var kinds = o.kinds || ['FALTA','OUTROS'];
@@ -857,7 +885,27 @@ var ArmazenagemFlow = (function(){
           var loc = findLocationByCode(locations, code);
           return loc ? {ok:true, matched:loc} : {ok:false, gotDisplay: code};
         },
-        onAccept: function(loc){ chosenLocation = loc; renderConfirmStep(); return false; }
+        onAccept: function(loc){
+          DB.stockAtLocationRaw(loc.id).then(function(rows){
+            var other = rows.find(function(s){
+              return !(s.product_id===product.id && (s.variation_id||null)===(group.variationId||null));
+            });
+            if(other){
+              var otherProduct = refs.products.find(function(p){ return p.id===other.product_id; });
+              confirmSheet({
+                title: 'Local já ocupado',
+                message: 'O endereço '+loc.code+' já tem '+productLabel(otherProduct, other.variation_id)+' guardado ('+Number(other.quantity)+' un.). Tem certeza que quer guardar '+productLabel(product, group.variationId)+' aqui também?',
+                confirmLabel: 'Sim, guardar mesmo assim',
+                cancelLabel: 'Cancelar, bipar outro local'
+              }).then(function(ok){
+                if(ok){ chosenLocation = loc; renderConfirmStep(); }
+              });
+            } else {
+              chosenLocation = loc; renderConfirmStep();
+            }
+          }).catch(function(){ chosenLocation = loc; renderConfirmStep(); });
+          return false;
+        }
       });
     }
 
