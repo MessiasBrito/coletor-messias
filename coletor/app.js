@@ -239,6 +239,68 @@ var DB = {
   async openOccurrenceKeys(){
     try{ var r = await sbDarvik.rpc('open_occurrence_keys'); if(r.error || !r.data) return []; return r.data; }catch(e){ return []; }
   },
+  /* Auto-reparo da ponte, para pedidos de venda — mesma ideia do
+     syncStorageFromDarvik() acima, mas para pedidos_venda: confere direto no
+     banco do DARVIK se algum pedido não chegou aqui ainda (ponte falhou na
+     criação) ou ficou PRESO em "aguardando pagamento" mesmo depois do
+     pagamento já ter sido registrado no painel (ponte não avisou a troca de
+     status). Nunca mexe em nenhum outro status — só "aguardando pagamento"
+     — porque esse é o único status que o coletor NUNCA escreve sozinho; se
+     mexesse em qualquer outro, correria o risco de desfazer um progresso que
+     o próprio coletor já fez (ex.: separação em andamento). Devolve quantos
+     pedidos foram trazidos/corrigidos. */
+  async syncSalesOrdersFromDarvik(){
+    if(!sbDarvik || !sb) return 0;
+    var ses = await sbDarvik.auth.getSession();
+    if(!ses || !ses.data || !ses.data.session) return 0;
+    var rd = await sbDarvik.from('sales_orders').select('*');
+    if(rd.error || !rd.data || !rd.data.length) return 0;
+    var remote = rd.data;
+    var rc = await sb.from('pedidos_venda').select('id, status');
+    if(rc.error) return 0;
+    var local = {}; (rc.data||[]).forEach(function(r){ local[r.id] = r.status; });
+
+    var missing = remote.filter(function(o){ return !local.hasOwnProperty(o.id); });
+    if(missing.length){
+      // Garante que todo produto citado nos itens desses pedidos já existe
+      // aqui — um pedido pode ser a primeira vez que um produto aparece no
+      // coletor (ex.: venda online de algo que nunca passou por armazenagem).
+      var pIds = [];
+      missing.forEach(function(o){ (o.items||[]).forEach(function(it){
+        if(it.productId && pIds.indexOf(it.productId)<0) pIds.push(it.productId);
+      }); });
+      if(pIds.length){
+        var hp = await sb.from('produtos').select('id').in('id', pIds);
+        var hasP = {}; ((hp.data)||[]).forEach(function(r){ hasP[r.id]=1; });
+        var needP = pIds.filter(function(i){ return !hasP[i]; });
+        if(needP.length){
+          var dp = await sbDarvik.from('products').select('*').in('id', needP);
+          if(dp.data && dp.data.length){
+            await sb.from('produtos').upsert(dp.data.map(function(p){
+              return { id:p.id, sku:p.sku, name:p.name, category_id:p.category_id, brand:p.brand, price:p.price, variations:p.variations||[], created_at:p.created_at };
+            }), { onConflict:'id', ignoreDuplicates:true });
+          }
+        }
+      }
+      var insOrd = await sb.from('pedidos_venda').upsert(missing.map(function(o){
+        return { id:o.id, code:o.code, channel:o.channel, customer_id:o.customer_id||null, status:o.status, priority:o.priority||'NORMAL', created_at:o.created_at, created_by:o.created_by||null };
+      }), { onConflict:'id', ignoreDuplicates:true });
+      if(!insOrd.error){
+        var items = [];
+        missing.forEach(function(o){ (o.items||[]).forEach(function(it){
+          items.push({ id:it.id, pedido_id:o.id, product_id:it.productId, variation_id:it.variationId||null, qty:it.qty, location_id:it.locationId||null, separated:!!it.separated, conferred:!!it.conferred });
+        }); });
+        if(items.length) await sb.from('itens_pedido_venda').upsert(items, { onConflict:'id', ignoreDuplicates:true });
+      }
+    }
+
+    var stuck = remote.filter(function(o){ return local[o.id]==='AGUARDANDO_PAGAMENTO' && o.status!=='AGUARDANDO_PAGAMENTO'; });
+    if(stuck.length){
+      await Promise.all(stuck.map(function(o){ return sb.from('pedidos_venda').update({status:o.status}).eq('id', o.id); }));
+    }
+
+    return missing.length + stuck.length;
+  },
   async salesOrdersByStatus(statuses){
     var r = await sb.from('pedidos_venda').select('*').in('status', statuses).order('created_at', {ascending:true});
     if(r.error) throw r.error; return r.data;
@@ -962,21 +1024,44 @@ var ArmazenagemFlow = (function(){
 
 /* ============ SEPARAÇÃO ============ */
 var SeparacaoFlow = (function(){
+  /* Enquanto a lista estiver na tela, fica reconferindo sozinho com o painel
+     a cada 12s (sem precisar sair e voltar pra forçar) — pra não depender de
+     ninguém lembrar de atualizar na hora da apresentação. Para assim que sai
+     da lista (pra tela de um pedido, ou de volta pro Início), pra não ficar
+     gastando bateria/dados à toa nem brigar com o que o próprio coletor já
+     mudou localmente. */
+  var pollTimer = null;
+  function stopPoll(){ if(pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
+
   function list(){
-    app.innerHTML = topbarHtml('Separação', {back:true}) + '<div class="view"><div id="list-area"><div class="center-msg"><span class="spinner"></span></div></div></div>';
-    bindBack(renderHome);
-    DB.salesOrdersByStatus(['AGUARDANDO_SEPARACAO','EM_SEPARACAO']).then(function(orders){
-      orders.sort(function(a,b){ if(a.priority!==b.priority) return a.priority==='ALTA'?-1:1; return new Date(a.created_at)-new Date(b.created_at); });
+    stopPoll();
+    app.innerHTML = topbarHtml('Separação', {back:true}) + '<div class="view"><div class="list-head"><div class="list-count" id="list-count"></div><button class="btn btn-sm" id="btn-refresh">↻</button></div><div id="list-area"><div class="center-msg"><span class="spinner"></span></div></div></div>';
+    bindBack(function(){ stopPoll(); renderHome(); });
+    document.getElementById('btn-refresh').addEventListener('click', function(){ loadList(); });
+    loadList();
+    pollTimer = setInterval(loadList, 12000);
+  }
+
+  function loadList(){
+    return DB.syncSalesOrdersFromDarvik().catch(function(){ return 0; }).then(function(n){
+      if(n>0) toast(n===1?'1 pedido atualizado do painel.':n+' pedidos atualizados do painel.','good');
+      return DB.salesOrdersByStatus(['AGUARDANDO_SEPARACAO','EM_SEPARACAO']);
+    }).then(function(orders){
       var area = document.getElementById('list-area');
+      if(!area){ stopPoll(); return; } // já saiu dessa tela enquanto isso rodava
+      orders.sort(function(a,b){ if(a.priority!==b.priority) return a.priority==='ALTA'?-1:1; return new Date(a.created_at)-new Date(b.created_at); });
+      var countEl = document.getElementById('list-count');
+      if(countEl) countEl.textContent = orders.length+(orders.length===1?' pedido pendente':' pedidos pendentes');
       if(orders.length===0){ area.innerHTML = '<div class="empty-state">Nenhum pedido aguardando separação.</div>'; return; }
       area.innerHTML = orders.map(function(o){
         return '<div class="list-item"><div><div class="code">'+esc(o.code)+'</div><div class="meta">'+(o.channel==='LOJA'?'Loja física':'Online')+' · <span class="'+(o.priority==='ALTA'?'priority-alta':'')+'">'+(o.priority==='ALTA'?'Alta':'Normal')+'</span></div></div><button class="btn btn-primary btn-sm" data-open="'+o.id+'">'+(o.status==='EM_SEPARACAO'?'Continuar':'Iniciar')+'</button></div>';
       }).join('');
       area.querySelectorAll('[data-open]').forEach(function(b){ b.addEventListener('click', function(){ openOrder(b.getAttribute('data-open')); }); });
-    }).catch(function(){ document.getElementById('list-area').innerHTML = '<div class="error-msg">Erro ao carregar pedidos.</div>'; });
+    }).catch(function(){ var area=document.getElementById('list-area'); if(area) area.innerHTML = '<div class="error-msg">Erro ao carregar pedidos.</div>'; });
   }
 
   function openOrder(orderId){
+    stopPoll();
     app.innerHTML = topbarHtml('Separação', {back:true}) + '<div class="view"><div class="center-msg"><span class="spinner"></span></div></div>';
     bindBack(list);
     Promise.all([DB.orderItems(orderId), DB.products(), DB.locations(), DB.openOccurrenceKeys()]).then(function(res){
@@ -1114,20 +1199,39 @@ var SeparacaoFlow = (function(){
 
 /* ============ CONFERÊNCIA ============ */
 var ConferenciaFlow = (function(){
+  /* Mesmo auto-reparo com reconferência periódica da tela de Separação,
+     aqui pra Conferência. */
+  var pollTimer = null;
+  function stopPoll(){ if(pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
+
   function list(){
-    app.innerHTML = topbarHtml('Conferência', {back:true}) + '<div class="view"><div id="list-area"><div class="center-msg"><span class="spinner"></span></div></div></div>';
-    bindBack(renderHome);
-    DB.salesOrdersByStatus(['EM_CONFERENCIA']).then(function(orders){
+    stopPoll();
+    app.innerHTML = topbarHtml('Conferência', {back:true}) + '<div class="view"><div class="list-head"><div class="list-count" id="list-count"></div><button class="btn btn-sm" id="btn-refresh">↻</button></div><div id="list-area"><div class="center-msg"><span class="spinner"></span></div></div></div>';
+    bindBack(function(){ stopPoll(); renderHome(); });
+    document.getElementById('btn-refresh').addEventListener('click', function(){ loadList(); });
+    loadList();
+    pollTimer = setInterval(loadList, 12000);
+  }
+
+  function loadList(){
+    return DB.syncSalesOrdersFromDarvik().catch(function(){ return 0; }).then(function(n){
+      if(n>0) toast(n===1?'1 pedido atualizado do painel.':n+' pedidos atualizados do painel.','good');
+      return DB.salesOrdersByStatus(['EM_CONFERENCIA']);
+    }).then(function(orders){
       var area = document.getElementById('list-area');
+      if(!area){ stopPoll(); return; }
+      var countEl = document.getElementById('list-count');
+      if(countEl) countEl.textContent = orders.length+(orders.length===1?' pedido pendente':' pedidos pendentes');
       if(orders.length===0){ area.innerHTML = '<div class="empty-state">Nenhum pedido aguardando conferência.</div>'; return; }
       area.innerHTML = orders.map(function(o){
         return '<div class="list-item"><div><div class="code">'+esc(o.code)+'</div><div class="meta">'+(o.channel==='LOJA'?'Loja física':'Online')+'</div></div><button class="btn btn-primary btn-sm" data-open="'+o.id+'">Conferir</button></div>';
       }).join('');
       area.querySelectorAll('[data-open]').forEach(function(b){ b.addEventListener('click', function(){ openOrder(b.getAttribute('data-open')); }); });
-    }).catch(function(){ document.getElementById('list-area').innerHTML = '<div class="error-msg">Erro ao carregar pedidos.</div>'; });
+    }).catch(function(){ var area=document.getElementById('list-area'); if(area) area.innerHTML = '<div class="error-msg">Erro ao carregar pedidos.</div>'; });
   }
 
   function openOrder(orderId){
+    stopPoll();
     app.innerHTML = topbarHtml('Conferência', {back:true}) + '<div class="view"><div class="center-msg"><span class="spinner"></span></div></div>';
     bindBack(list);
     Promise.all([DB.orderItems(orderId), DB.products(), DB.openOccurrenceKeys()]).then(function(res){
